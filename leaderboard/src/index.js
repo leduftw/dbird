@@ -15,7 +15,9 @@ const FLAP_INPUTS = new Set(["space", "up", "w", "k", "click"]);
 const VERSION_PATTERN = /^[0-9A-Za-z.+-]{1,32}$/;
 const OS_PATTERN = /^[a-z0-9_]{1,32}$/;
 const COUNTRY_PATTERN = /^[A-Z0-9]{2}$/;
-export const RUN_RETENTION_SECONDS = 365 * 24 * 60 * 60;
+// Not exported: the Workers runtime refuses a main module whose named exports
+// aren't handlers, so only functions and classes are exported here.
+const RUN_RETENTION_SECONDS = 365 * 24 * 60 * 60;
 
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",

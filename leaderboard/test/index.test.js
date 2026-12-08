@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import worker, { handleRequest, RUN_RETENTION_SECONDS } from "../src/index.js";
+import worker, { handleRequest } from "../src/index.js";
+
+const YEAR_SECONDS = 365 * 24 * 60 * 60;
 
 const ALPHA_CREDENTIAL = "a".repeat(64);
 const BETA_CREDENTIAL = "b".repeat(64);
@@ -424,6 +426,18 @@ test("the daily schedule deletes runs received more than a year ago", async () =
   assert.equal(statements.length, 1);
   assert.match(statements[0].sql, /DELETE FROM runs\s+WHERE received_at < \?1/);
   assert.deepEqual(statements[0].values, [
-    scheduledTime / 1000 - RUN_RETENTION_SECONDS,
+    scheduledTime / 1000 - YEAR_SECONDS,
   ]);
+});
+
+test("the main module only has exports the Workers runtime accepts", async () => {
+  // workerd treats every named export as an entrypoint and refuses to start
+  // when one isn't a function or class, which `wrangler deploy --dry-run`
+  // doesn't catch.
+  const exports = await import("../src/index.js");
+  for (const [name, value] of Object.entries(exports)) {
+    if (name !== "default") {
+      assert.equal(typeof value, "function", `export ${name}`);
+    }
+  }
 });

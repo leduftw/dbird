@@ -29,6 +29,9 @@ Deploying the leaderboard is still manual (`npm run deploy` after `npx wrangler 
   `src/terminal.rs` draw it; `src/audio.rs` plays the sounds.
 - `src/online.rs` talks to the leaderboard. Its address is built in, and the
   `DBIRD_LEADERBOARD_URL` variable overrides it at run time or at build time.
+- `src/telemetry.rs` is the opt-in gameplay telemetry of online games: the
+  question asked once, `dbird telemetry`, and the record of each run, which
+  `src/online.rs` queues and sends. Nothing in it runs offline.
 - `src/storage.rs` keeps scores and online state outside the repository.
 - `src/cli.rs` parses the command line with clap and draws its help in the
   playbook's colors; `src/update.rs` is `dbird update`.
