@@ -113,6 +113,26 @@ DBIRD_LEADERBOARD_URL=http://127.0.0.1:8787 \
 
 See the [leaderboard deployment guide](https://github.com/leduftw/dbird/blob/main/leaderboard/README.md) for local development, deployment, cost notes, and the API's security boundary.
 
+### Gameplay telemetry
+
+Online games can share gameplay telemetry with dbird's developer, but only if the player agrees. The first online game asks once. The answer is saved, and the leaderboard works the same either way. Offline play never records or sends anything.
+
+With telemetry on, dbird sends one record for each run:
+
+- when the run started, how long it was played (pauses don't count), its score, and whether the bird died or the player quit
+- every flap, with its moment in the run and whether `Space`, `↑`, `W`, `K` or a mouse click caused it
+- the dbird version and operating system, and random IDs for the run and for that launch of the game
+
+Records are linked to your online username. The leaderboard service adds the country Cloudflare reports for the connection and never stores your IP address. Only the developer can read the records, and they're deleted after a year. A run that can't be sent right away waits next to your online profile and goes out with a later online game.
+
+```sh
+dbird telemetry        # show the current choice
+dbird telemetry on     # share telemetry from online games
+dbird telemetry off    # stop sharing and delete unsent runs
+```
+
+Setting `DO_NOT_TRACK` to anything but `0` or `false` turns telemetry off and skips the question, whatever was chosen. The answer is kept in `telemetry.json`, in the same state directory as the high score described below. To have runs that were already sent deleted sooner, open an issue on GitHub with your username.
+
 ## Options
 
 ```text
@@ -120,9 +140,10 @@ Usage: dbird [OPTIONS]
        dbird <COMMAND>
 
 Commands:
-  update   Update dbird to the latest release
-  version  Print the version
-  help     Print this message or the help of the given subcommand(s)
+  update     Update dbird to the latest release
+  telemetry  Show or change whether online games share gameplay telemetry
+  version    Print the version
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
       --ascii          Use ASCII-only graphics
