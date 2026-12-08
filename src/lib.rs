@@ -4,6 +4,7 @@ pub mod game;
 pub mod online;
 pub mod signals;
 pub mod storage;
+pub mod telemetry;
 pub mod terminal;
 pub mod theme;
 pub mod ui;

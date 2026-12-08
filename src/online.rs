@@ -2,23 +2,31 @@
 //!
 //! Online play is always explicit. The game keeps a small local profile only
 //! for the player's private credential, a cached best, and a score waiting to
-//! be retried; the leaderboard service remains the source of truth.
+//! be retried; the leaderboard service remains the source of truth. When the
+//! player shares telemetry, finished runs wait in a queue next to the profile
+//! until the background worker has sent them.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::storage::{atomic_write, state_file_path};
+use crate::telemetry::{Run, RunQueue};
 
 const PROFILE_VERSION: u8 = 1;
 const PROFILE_DIRECTORY: &str = "online";
+/// `<username>.runs.json` beside `<username>.json`. Usernames have no dots,
+/// so a queue can never be mistaken for a profile.
+const RUN_QUEUE_EXTENSION: &str = "runs.json";
 const ENDPOINT_ENVIRONMENT: &str = "DBIRD_LEADERBOARD_URL";
 const OFFICIAL_ENDPOINT: &str = "https://dbird-leaderboard.leduftw.workers.dev";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
@@ -234,6 +242,8 @@ fn valid_credential(value: &str) -> bool {
 pub struct OnlineSession {
     profile_path: PathBuf,
     profile: StoredProfile,
+    /// Unsent telemetry, shared with the worker; `None` unless sharing is on.
+    runs: Option<Arc<Mutex<RunQueue>>>,
     commands: Sender<WorkerCommand>,
     events: Receiver<WorkerEvent>,
     view: OnlineView,
@@ -241,7 +251,8 @@ pub struct OnlineSession {
 
 impl OnlineSession {
     /// Enables online play for `username` using the configured leaderboard URL.
-    pub fn connect(username: &str) -> Result<Self, OnlineError> {
+    /// With `share_telemetry`, finished runs and earlier unsent ones are sent.
+    pub fn connect(username: &str, share_telemetry: bool) -> Result<Self, OnlineError> {
         let username = Username::parse(username)?;
         let endpoint = configured_endpoint();
         let profile_path =
@@ -249,13 +260,14 @@ impl OnlineSession {
                 .ok_or_else(|| {
                     OnlineError::new("online play needs a writable user state directory")
                 })?;
-        Self::connect_at(username, endpoint, profile_path)
+        Self::connect_at(username, endpoint, profile_path, share_telemetry)
     }
 
     fn connect_at(
         username: Username,
         endpoint: String,
         profile_path: PathBuf,
+        share_telemetry: bool,
     ) -> Result<Self, OnlineError> {
         let endpoint = validate_endpoint(endpoint)?;
         let profile = StoredProfile::load_or_create(&profile_path, &username)?;
@@ -263,6 +275,9 @@ impl OnlineSession {
         let (command_sender, command_receiver) = mpsc::channel();
         let (event_sender, event_receiver) = mpsc::channel();
         let worker_profile = profile.clone();
+        let runs = share_telemetry
+            .then(|| Arc::new(Mutex::new(RunQueue::load(run_queue_path(&profile_path)))));
+        let worker_runs = runs.clone();
 
         thread::Builder::new()
             .name("dbird-leaderboard".into())
@@ -272,6 +287,7 @@ impl OnlineSession {
                     worker_profile.username,
                     worker_profile.credential,
                     worker_profile.pending_high_score,
+                    worker_runs,
                     command_receiver,
                     event_sender,
                 );
@@ -291,6 +307,7 @@ impl OnlineSession {
                 detail: None,
             },
             profile,
+            runs,
             commands: command_sender,
             events: event_receiver,
         })
@@ -318,6 +335,18 @@ impl OnlineSession {
         self.commands
             .send(WorkerCommand::Submit(score))
             .map_err(|_| OnlineError::new("leaderboard worker stopped unexpectedly"))
+    }
+
+    /// Queues a finished run on disk, then asks the background worker to send
+    /// it. Does nothing unless this session shares telemetry. Telemetry never
+    /// interrupts a game, so a queue that can't be saved is still sent from
+    /// memory.
+    pub fn record_run(&mut self, run: Run) {
+        let Some(runs) = &self.runs else {
+            return;
+        };
+        let _ = lock(runs).push(run);
+        let _ = self.commands.send(WorkerCommand::SendRuns);
     }
 
     /// Refreshes the global leaderboard without blocking the game loop.
@@ -410,6 +439,7 @@ fn validate_endpoint(value: String) -> Result<String, OnlineError> {
 enum WorkerCommand {
     Submit(u32),
     Refresh,
+    SendRuns,
 }
 
 enum WorkerEvent {
@@ -451,6 +481,7 @@ fn leaderboard_worker(
     username: String,
     credential: String,
     pending_score: u32,
+    runs: Option<Arc<Mutex<RunQueue>>>,
     commands: Receiver<WorkerCommand>,
     events: Sender<WorkerEvent>,
 ) {
@@ -460,6 +491,7 @@ fn leaderboard_worker(
         .build();
     let agent = ureq::Agent::new_with_config(config);
     let mut pending_score = pending_score;
+    let runs = runs.as_deref();
     let mut registered = synchronize(
         &agent,
         &endpoint,
@@ -468,6 +500,9 @@ fn leaderboard_worker(
         &mut pending_score,
         &events,
     );
+    if registered {
+        send_runs(&agent, &endpoint, &username, &credential, runs);
+    }
 
     while let Ok(command) = commands.recv() {
         match command {
@@ -480,6 +515,24 @@ fn leaderboard_worker(
                     &mut pending_score,
                     &events,
                 );
+                if registered {
+                    send_runs(&agent, &endpoint, &username, &credential, runs);
+                }
+            }
+            WorkerCommand::SendRuns => {
+                if !registered {
+                    registered = synchronize(
+                        &agent,
+                        &endpoint,
+                        &username,
+                        &credential,
+                        &mut pending_score,
+                        &events,
+                    );
+                }
+                if registered {
+                    send_runs(&agent, &endpoint, &username, &credential, runs);
+                }
             }
             WorkerCommand::Submit(score) => {
                 pending_score = pending_score.max(score);
@@ -570,6 +623,103 @@ fn submit_score(
         .header("Authorization", &format!("Bearer {credential}"))
         .send_json(ScoreSubmission { score });
     decode_response(result).and_then(|snapshot| validate_snapshot(snapshot, username))
+}
+
+/// Whether the worker is done with a run or should keep it for later.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Delivery {
+    Done,
+    Later,
+}
+
+/// Sends queued runs oldest first, until the queue is empty or the service
+/// can't take one now. The worker holds the lock only between requests.
+fn send_runs(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    username: &str,
+    credential: &str,
+    runs: Option<&Mutex<RunQueue>>,
+) {
+    let Some(runs) = runs else {
+        return;
+    };
+    loop {
+        let Some(run) = lock(runs).front().cloned() else {
+            return;
+        };
+        match deliver_run(agent, endpoint, username, credential, &run) {
+            Delivery::Done => {
+                let _ = lock(runs).remove(&run.id);
+            }
+            Delivery::Later => return,
+        }
+    }
+}
+
+fn deliver_run(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    username: &str,
+    credential: &str,
+    run: &Run,
+) -> Delivery {
+    let result = agent
+        .post(format!("{endpoint}/v1/players/{username}/runs"))
+        .header("User-Agent", concat!("dbird/", env!("CARGO_PKG_VERSION")))
+        .header("Authorization", &format!("Bearer {credential}"))
+        .send_json(run);
+    match result {
+        Ok(response) => delivery_after(response.status().as_u16()),
+        Err(_) => Delivery::Later,
+    }
+}
+
+/// What the service's answer means for a run: stored, or refused for a
+/// reason a retry can't change, is done; anything else waits for later.
+fn delivery_after(status: u16) -> Delivery {
+    match status {
+        200..=299 | 400 | 401 | 403 | 409 | 413 | 422 => Delivery::Done,
+        // 404 is a service that hasn't been updated yet; 429 and 5xx are busy
+        // or failing.
+        _ => Delivery::Later,
+    }
+}
+
+/// The queue's lock, even after a panic elsewhere: it only holds runs.
+fn lock(runs: &Mutex<RunQueue>) -> MutexGuard<'_, RunQueue> {
+    runs.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn run_queue_path(profile_path: &Path) -> PathBuf {
+    profile_path.with_extension(RUN_QUEUE_EXTENSION)
+}
+
+/// Deletes every player's unsent runs, for `dbird telemetry off`, and returns
+/// how many there were.
+pub(crate) fn delete_queued_runs() -> io::Result<usize> {
+    let Some(directory) = state_file_path(PROFILE_DIRECTORY) else {
+        return Ok(0);
+    };
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let suffix = format!(".{RUN_QUEUE_EXTENSION}");
+    let mut deleted = 0;
+    for entry in entries {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.ends_with(&suffix))
+        {
+            deleted += RunQueue::load(path.clone()).len();
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(deleted)
 }
 
 fn decode_response(
@@ -687,9 +837,13 @@ mod tests {
         let directory = TestDirectory::new();
         let path = directory.0.join("player.json");
         let username = Username::parse("QueueBird").expect("valid username");
-        let mut session =
-            OnlineSession::connect_at(username.clone(), "http://127.0.0.1:9".into(), path.clone())
-                .expect("create online session");
+        let mut session = OnlineSession::connect_at(
+            username.clone(),
+            "http://127.0.0.1:9".into(),
+            path.clone(),
+            false,
+        )
+        .expect("create online session");
 
         session.submit(27).expect("queue score");
 
@@ -698,6 +852,69 @@ mod tests {
         assert_eq!(stored.pending_high_score, 27);
         assert_eq!(session.high_score(), 27);
         assert_eq!(session.view().status, SyncStatus::Queued);
+    }
+
+    fn finished_run() -> Run {
+        let mut recorder = crate::telemetry::RunRecorder::new().expect("recorder");
+        recorder.start();
+        recorder.flap(12, crate::telemetry::FlapInput::Click);
+        recorder
+            .finish(120, 1, crate::telemetry::RunEnding::Died)
+            .expect("finished run")
+    }
+
+    #[test]
+    fn a_shared_run_is_queued_beside_the_profile_before_the_network_finishes() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("runbird.json");
+        let username = Username::parse("RunBird").expect("valid username");
+        let mut session =
+            OnlineSession::connect_at(username, "http://127.0.0.1:9".into(), path.clone(), true)
+                .expect("create online session");
+
+        let run = finished_run();
+        session.record_run(run.clone());
+
+        let queue = RunQueue::load(directory.0.join("runbird.runs.json"));
+        assert_eq!(queue.front(), Some(&run));
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn without_telemetry_a_run_is_neither_queued_nor_sent() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("quietbird.json");
+        let username = Username::parse("QuietBird").expect("valid username");
+        let mut session =
+            OnlineSession::connect_at(username, "http://127.0.0.1:9".into(), path.clone(), false)
+                .expect("create online session");
+
+        session.record_run(finished_run());
+
+        assert!(!directory.0.join("quietbird.runs.json").exists());
+    }
+
+    #[test]
+    fn a_run_is_retried_only_when_the_service_might_take_it_later() {
+        for status in [200, 201, 204, 400, 401, 403, 409, 413, 422] {
+            assert_eq!(delivery_after(status), Delivery::Done, "{status}");
+        }
+        for status in [404, 408, 429, 500, 502, 503] {
+            assert_eq!(delivery_after(status), Delivery::Later, "{status}");
+        }
+    }
+
+    #[test]
+    fn run_queues_can_never_collide_with_profiles() {
+        assert_eq!(
+            run_queue_path(Path::new("online/bird-runs.json")),
+            Path::new("online/bird-runs.runs.json")
+        );
+        assert_eq!(
+            run_queue_path(Path::new("online/bird.json")),
+            Path::new("online/bird.runs.json")
+        );
+        assert!(Username::parse("bird.runs").is_err());
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use clap::builder::StyledStr;
 use clap::builder::styling::{AnsiColor, Style, Styles};
 use clap::error::ErrorKind;
-use clap::{Arg, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{Arg, Command, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 /// The repo's GitHub description as a sentence: dbird's help and its repo
 /// describe it in the same words.
@@ -52,10 +52,19 @@ pub struct CliOptions {
     pub reset_score: bool,
 }
 
+/// What `dbird telemetry` sets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum TelemetrySetting {
+    On,
+    Off,
+}
+
 /// What the command line asks dbird to do.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CliCommand {
     Run(CliOptions),
+    /// Show the telemetry choice, or set it.
+    Telemetry(Option<TelemetrySetting>),
     Update,
     Version,
 }
@@ -101,6 +110,12 @@ enum Subcommands {
     /// Update dbird to the latest release
     #[command(alias = "upgrade")]
     Update,
+    /// Show or change whether online games share gameplay telemetry
+    Telemetry {
+        /// Turn telemetry on or off; leave it out to see the current choice
+        #[arg(value_enum, value_name = "SETTING")]
+        setting: Option<TelemetrySetting>,
+    },
     /// Print the version
     Version,
 }
@@ -168,6 +183,7 @@ where
     let arguments = Arguments::from_arg_matches_mut(&mut matches)?;
     Ok(match arguments.command {
         Some(Subcommands::Update) => CliCommand::Update,
+        Some(Subcommands::Telemetry { setting }) => CliCommand::Telemetry(setting),
         Some(Subcommands::Version) => CliCommand::Version,
         None => CliCommand::Run(CliOptions {
             ascii: arguments.ascii,
@@ -456,10 +472,22 @@ mod tests {
         assert_eq!(parse_args(["upgrade"]).unwrap(), CliCommand::Update);
         assert_eq!(parse_args(["version"]).unwrap(), CliCommand::Version);
         assert_eq!(
+            parse_args(["telemetry"]).unwrap(),
+            CliCommand::Telemetry(None)
+        );
+        assert_eq!(
+            parse_args(["telemetry", "on"]).unwrap(),
+            CliCommand::Telemetry(Some(TelemetrySetting::On))
+        );
+        assert_eq!(
+            parse_args(["telemetry", "off", "--no-color"]).unwrap(),
+            CliCommand::Telemetry(Some(TelemetrySetting::Off))
+        );
+        assert_eq!(
             parse_args(["update", "--no-color"]).unwrap(),
             CliCommand::Update
         );
-        for name in ["update", "upgrade", "version"] {
+        for name in ["update", "upgrade", "version", "telemetry"] {
             assert_eq!(
                 parse_args(["--no-color", name]).unwrap(),
                 parse_args([name, "--no-color"]).unwrap(),
@@ -503,12 +531,27 @@ mod tests {
     }
 
     #[test]
+    fn help_of_the_telemetry_command() {
+        let (expected, code) = shown(&["telemetry", "--help"]);
+        assert_eq!(code, 0);
+        assert!(expected.starts_with(
+            "Show or change whether online games share gameplay telemetry\n\n\
+             Usage: dbird telemetry [OPTIONS] [SETTING]\n"
+        ));
+        assert!(expected.contains(
+            "  [SETTING]  Turn telemetry on or off; leave it out to see the current choice"
+        ));
+        assert_eq!(shown(&["help", "telemetry"]), (expected, 0));
+    }
+
+    #[test]
     fn help_describes_dbird_and_lists_everything_once() {
         let help = help().to_string();
         assert!(help.starts_with(&format!("{DESCRIPTION}\n\nUsage: dbird [OPTIONS]\n")));
         for line in [
-            "  update   Update dbird to the latest release",
-            "  version  Print the version",
+            "  update     Update dbird to the latest release",
+            "  telemetry  Show or change whether online games share gameplay telemetry",
+            "  version    Print the version",
             "      --seed <NUMBER>  Play the same deterministic course every round",
             "      --online <NAME>  Opt in to the global leaderboard as this username",
             "  -h, --help           Print help",
@@ -580,6 +623,11 @@ mod tests {
             &["--seed", "1", "update"],
             &["update", "--mute"],
             &["help", "fly-now"],
+            &["telemetry", "maybe"],
+            &["telemetry", "ON"],
+            &["telemetry", "on", "off"],
+            &["telemetry", "--mute"],
+            &["--mute", "telemetry"],
             &["--", "--no-color"],
             &["--no-color=true"],
         ] {
