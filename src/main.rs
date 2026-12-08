@@ -99,13 +99,17 @@ fn run_game(options: CliOptions) -> Result<(), Box<dyn Error>> {
     }
     // Asked before the game takes over the terminal, and only online: offline
     // play never records or sends telemetry.
-    let share_telemetry = options.online_username.is_some() && telemetry::online_consent()?;
+    let consent = if options.online_username.is_some() {
+        telemetry::online_consent()?
+    } else {
+        None
+    };
     let mut online = options
         .online_username
         .as_deref()
-        .map(|username| OnlineSession::connect(username, share_telemetry))
+        .map(|username| OnlineSession::connect_with_consent(username, consent.clone()))
         .transpose()?;
-    let mut recorder = if share_telemetry {
+    let mut recorder = if consent.is_some() {
         RunRecorder::new().ok()
     } else {
         None
@@ -282,7 +286,9 @@ fn run_game(options: CliOptions) -> Result<(), Box<dyn Error>> {
                             KeyAction::Start => {
                                 pending_sounds.clear();
                                 audio.play(Sound::Wing);
-                                if let Some(recorder) = recorder.as_mut() {
+                                if let Some(recorder) = recorder.as_mut()
+                                    && consent.as_ref().is_some_and(telemetry::Consent::is_current)
+                                {
                                     recorder.start();
                                 }
                             }

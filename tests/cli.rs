@@ -176,10 +176,12 @@ fn telemetry_can_be_shown_turned_on_and_turned_off() {
         "Telemetry hasn't been chosen yet: the next online game asks first.\n"
     );
     assert_eq!(state.says(&["telemetry", "on"], None), ON);
-    assert_eq!(
-        fs::read_to_string(state.dbird_directory().join("telemetry.json")).unwrap(),
-        "{\"version\":1,\"share\":true}\n"
-    );
+    let choice: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.dbird_directory().join("telemetry.json")).unwrap())
+            .unwrap();
+    assert_eq!(choice["version"], 1);
+    assert_eq!(choice["share"], true);
+    assert_eq!(choice["generation"].as_str().unwrap().len(), 32);
     assert_eq!(state.says(&["telemetry"], None), ON);
     assert_eq!(state.says(&["telemetry"], Some("0")), ON);
     assert_eq!(
@@ -189,24 +191,17 @@ fn telemetry_can_be_shown_turned_on_and_turned_off() {
 
     // Two runs are still waiting to be sent for one player.
     let online = state.dbird_directory().join("online");
-    fs::create_dir_all(&online).unwrap();
-    let run = |id: &str| {
-        format!(
-            r#"{{"id":"{id}","session_id":"s","started_at":0,"duration_ms":0,"score":0,"ending":"died","flaps":[],"version":"1","os":"linux"}}"#
-        )
-    };
-    fs::write(
-        online.join("bird.runs.json"),
-        format!(r#"{{"version":1,"runs":[{},{}]}}"#, run("a"), run("b")),
-    )
-    .unwrap();
+    let queue = online.join("bird.runs");
+    fs::create_dir_all(&queue).unwrap();
+    fs::write(queue.join("first.json"), "{}").unwrap();
+    fs::write(queue.join("second.json"), "{}").unwrap();
     fs::write(online.join("bird.json"), "the profile stays").unwrap();
 
     assert_eq!(
         state.says(&["telemetry", "off"], None),
         "Telemetry is off: nothing is shared, and 2 unsent runs were deleted.\n"
     );
-    assert!(!online.join("bird.runs.json").exists());
+    assert!(!queue.exists());
     assert_eq!(
         fs::read_to_string(online.join("bird.json")).unwrap(),
         "the profile stays"
