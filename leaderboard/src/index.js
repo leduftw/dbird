@@ -5,6 +5,18 @@ const MAX_SCORE = 4_294_967_295;
 const MAX_BODY_BYTES = 4_096;
 const LEADERBOARD_LIMIT = 10;
 
+// Gameplay telemetry: one run per request, from players who opted in.
+const MAX_RUN_BODY_BYTES = 256 * 1024;
+const MAX_RUN_FLAPS = 10_000;
+const MAX_RUN_DURATION_MS = 24 * 60 * 60 * 1000;
+const RANDOM_ID_PATTERN = /^[a-f0-9]{32}$/;
+const RUN_ENDINGS = new Set(["died", "quit"]);
+const FLAP_INPUTS = new Set(["space", "up", "w", "k", "click"]);
+const VERSION_PATTERN = /^[0-9A-Za-z.+-]{1,32}$/;
+const OS_PATTERN = /^[a-z0-9_]{1,32}$/;
+const COUNTRY_PATTERN = /^[A-Z0-9]{2}$/;
+export const RUN_RETENTION_SECONDS = 365 * 24 * 60 * 60;
+
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
   "cache-control": "no-store",
@@ -24,7 +36,25 @@ export default {
       return json({ error: "Leaderboard service is temporarily unavailable." }, 500);
     }
   },
+
+  // The daily cron in wrangler.jsonc: telemetry is kept for a year.
+  async scheduled(controller, environment, context) {
+    if (environment.DB) {
+      context.waitUntil(
+        pruneRuns(
+          new D1LeaderboardStore(environment.DB),
+          controller.scheduledTime,
+        ),
+      );
+    }
+  },
 };
+
+/** Deletes runs the service received more than a year before `nowMs`. */
+export async function pruneRuns(store, nowMs) {
+  const cutoff = Math.floor(nowMs / 1000) - RUN_RETENTION_SECONDS;
+  await store.deleteRunsReceivedBefore(cutoff);
+}
 
 export async function handleRequest(request, store) {
   const url = new URL(request.url);
@@ -107,6 +137,40 @@ export async function handleRequest(request, store) {
     return json(await store.snapshot(usernameKey));
   }
 
+  const runsMatch = url.pathname.match(
+    /^\/v1\/players\/([A-Za-z0-9][A-Za-z0-9_-]{2,15})\/runs$/,
+  );
+  if (request.method === "POST" && runsMatch) {
+    const usernameKey = runsMatch[1].toLowerCase();
+    if (!USERNAME_KEY_PATTERN.test(usernameKey)) {
+      return json({ error: "Invalid username." }, 400);
+    }
+    const credential = bearerCredential(request.headers.get("authorization"));
+    if (!credential) {
+      return json({ error: "A valid player credential is required." }, 401);
+    }
+    const body = await readJson(request, MAX_RUN_BODY_BYTES);
+    if (body instanceof Response) {
+      return body;
+    }
+    const run = validateRun(body);
+    if (run instanceof Response) {
+      return run;
+    }
+
+    const credentialHash = await hashCredential(credential);
+    const recorded = await store.recordRun(
+      usernameKey,
+      credentialHash,
+      run,
+      requestCountry(request),
+    );
+    if (!recorded) {
+      return json({ error: "Player credential was not accepted." }, 401);
+    }
+    return json({ ok: true });
+  }
+
   return json({ error: "Not found." }, 404);
 }
 
@@ -154,6 +218,55 @@ export class D1LeaderboardStore {
       .bind(score, usernameKey, credentialHash)
       .first();
     return Boolean(player);
+  }
+
+  // Stores one run once, however often the game retries it. The IP address
+  // is never passed in; only the country Cloudflare derived from it.
+  async recordRun(usernameKey, credentialHash, run, country) {
+    const player = await this.database
+      .prepare(
+        `SELECT credential_hash
+           FROM players
+          WHERE username_key = ?1`,
+      )
+      .bind(usernameKey)
+      .first();
+    if (player?.credential_hash !== credentialHash) {
+      return false;
+    }
+    await this.database
+      .prepare(
+        `INSERT INTO runs (
+           run_id, username_key, session_id, started_at, duration_ms,
+           score, ending, flaps, country, version, os, received_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, unixepoch())
+         ON CONFLICT (username_key, run_id) DO NOTHING`,
+      )
+      .bind(
+        run.id,
+        usernameKey,
+        run.sessionId,
+        run.startedAt,
+        run.durationMs,
+        run.score,
+        run.ending,
+        JSON.stringify(run.flaps),
+        country,
+        run.version,
+        run.os,
+      )
+      .run();
+    return true;
+  }
+
+  async deleteRunsReceivedBefore(cutoff) {
+    await this.database
+      .prepare(
+        `DELETE FROM runs
+          WHERE received_at < ?1`,
+      )
+      .bind(cutoff)
+      .run();
   }
 
   async leaderboard() {
@@ -248,9 +361,83 @@ function validateRegistration(body) {
   };
 }
 
-async function readJson(request) {
+function validateRun(body) {
+  const invalid = (message) => json({ error: message }, 400);
+  if (typeof body.id !== "string" || !RANDOM_ID_PATTERN.test(body.id)) {
+    return invalid("Run id must be 32 lowercase hexadecimal digits.");
+  }
+  if (
+    typeof body.session_id !== "string" ||
+    !RANDOM_ID_PATTERN.test(body.session_id)
+  ) {
+    return invalid("Session id must be 32 lowercase hexadecimal digits.");
+  }
+  if (!isWholeNumber(body.started_at)) {
+    return invalid("started_at must be a non-negative integer.");
+  }
+  if (
+    !isWholeNumber(body.duration_ms) ||
+    body.duration_ms > MAX_RUN_DURATION_MS
+  ) {
+    return invalid(
+      `duration_ms must be an integer between 0 and ${MAX_RUN_DURATION_MS}.`,
+    );
+  }
+  if (!isWholeNumber(body.score) || body.score > MAX_SCORE) {
+    return invalid(`Score must be an integer between 0 and ${MAX_SCORE}.`);
+  }
+  if (!RUN_ENDINGS.has(body.ending)) {
+    return invalid("ending must be died or quit.");
+  }
+  if (
+    !Array.isArray(body.flaps) ||
+    body.flaps.length > MAX_RUN_FLAPS ||
+    !body.flaps.every(
+      (flap) =>
+        Array.isArray(flap) &&
+        flap.length === 2 &&
+        isWholeNumber(flap[0]) &&
+        FLAP_INPUTS.has(flap[1]),
+    )
+  ) {
+    return invalid(
+      `flaps must list at most ${MAX_RUN_FLAPS} [tick, input] pairs, with input one of space, up, w, k or click.`,
+    );
+  }
+  if (typeof body.version !== "string" || !VERSION_PATTERN.test(body.version)) {
+    return invalid("Invalid dbird version.");
+  }
+  if (typeof body.os !== "string" || !OS_PATTERN.test(body.os)) {
+    return invalid("Invalid operating system.");
+  }
+  return {
+    id: body.id,
+    sessionId: body.session_id,
+    startedAt: body.started_at,
+    durationMs: body.duration_ms,
+    score: body.score,
+    ending: body.ending,
+    flaps: body.flaps,
+    version: body.version,
+    os: body.os,
+  };
+}
+
+function isWholeNumber(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+// The two-letter country Cloudflare derived from the connection, if any.
+function requestCountry(request) {
+  const country = request.cf?.country;
+  return typeof country === "string" && COUNTRY_PATTERN.test(country)
+    ? country
+    : null;
+}
+
+async function readJson(request, limit = MAX_BODY_BYTES) {
   const contentLength = Number(request.headers.get("content-length") || "0");
-  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+  if (Number.isFinite(contentLength) && contentLength > limit) {
     return json({ error: "Request body is too large." }, 413);
   }
   if (!request.body) {
@@ -267,7 +454,7 @@ async function readJson(request) {
         break;
       }
       totalBytes += value.byteLength;
-      if (totalBytes > MAX_BODY_BYTES) {
+      if (totalBytes > limit) {
         await reader.cancel();
         return json({ error: "Request body is too large." }, 413);
       }

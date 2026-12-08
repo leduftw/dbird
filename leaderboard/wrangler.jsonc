@@ -7,6 +7,10 @@
   "observability": {
     "enabled": true
   },
+  // Daily at 03:17 UTC, the Worker deletes telemetry runs older than a year.
+  "triggers": {
+    "crons": ["17 3 * * *"]
+  },
   "d1_databases": [
     {
       "binding": "DB",

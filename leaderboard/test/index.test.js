@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { handleRequest } from "../src/index.js";
+import worker, { handleRequest, RUN_RETENTION_SECONDS } from "../src/index.js";
 
 const ALPHA_CREDENTIAL = "a".repeat(64);
 const BETA_CREDENTIAL = "b".repeat(64);
@@ -10,6 +10,7 @@ class MemoryStore {
   constructor() {
     this.players = new Map();
     this.clock = 0;
+    this.runs = [];
   }
 
   async register(key, username, credentialHash) {
@@ -35,6 +36,17 @@ class MemoryStore {
     if (score > player.score) {
       player.score = score;
       player.achievedAt = ++this.clock;
+    }
+    return true;
+  }
+
+  async recordRun(key, credentialHash, run, country) {
+    const player = this.players.get(key);
+    if (!player || player.credentialHash !== credentialHash) {
+      return false;
+    }
+    if (!this.runs.some((stored) => stored.key === key && stored.run.id === run.id)) {
+      this.runs.push({ key, run, country });
     }
     return true;
   }
@@ -71,8 +83,8 @@ class MemoryStore {
   }
 }
 
-function request(path, { method = "GET", body, credential } = {}) {
-  const headers = {};
+function request(path, { method = "GET", body, credential, headers: extra } = {}) {
+  const headers = { ...extra };
   if (body !== undefined) {
     headers["content-type"] = "application/json";
   }
@@ -113,6 +125,44 @@ async function submit(store, username, score, credential = ALPHA_CREDENTIAL) {
       store,
     ),
   );
+}
+
+function sampleRun(overrides = {}) {
+  return {
+    id: "1".repeat(32),
+    session_id: "2".repeat(32),
+    started_at: 1_765_000_000,
+    duration_ms: 4_250,
+    score: 3,
+    ending: "died",
+    flaps: [
+      [12, "space"],
+      [40, "click"],
+      [71, "w"],
+    ],
+    version: "1.4.0",
+    os: "macos",
+    ...overrides,
+  };
+}
+
+async function sendRun(
+  store,
+  username,
+  run,
+  { credential = ALPHA_CREDENTIAL, cf, headers } = {},
+) {
+  const runRequest = request(`/v1/players/${username}/runs`, {
+    method: "POST",
+    body: run,
+    credential,
+    headers,
+  });
+  if (cf !== undefined) {
+    // Cloudflare attaches this to every request it forwards to the Worker.
+    Object.defineProperty(runRequest, "cf", { value: cf });
+  }
+  return json(await handleRequest(runRequest, store));
 }
 
 test("health and empty leaderboard are public", async () => {
@@ -213,4 +263,167 @@ test("unknown routes return JSON 404 responses", async () => {
   );
   assert.equal(response.status, 404);
   assert.equal(response.body.error, "Not found.");
+});
+
+test("runs need the player's own credential", async () => {
+  const store = new MemoryStore();
+  await register(store, "Alpha", ALPHA_CREDENTIAL);
+  await register(store, "Beta", BETA_CREDENTIAL);
+
+  for (const credential of [null, BETA_CREDENTIAL]) {
+    const rejected = await sendRun(store, "Alpha", sampleRun(), { credential });
+    assert.equal(rejected.status, 401, `credential ${credential}`);
+  }
+  const unknown = await sendRun(store, "Ghost", sampleRun());
+  assert.equal(unknown.status, 401);
+  assert.deepEqual(store.runs, []);
+});
+
+test("a run is stored with the country Cloudflare reports, never the IP address", async () => {
+  const store = new MemoryStore();
+  await register(store, "Alpha");
+
+  const stored = await sendRun(store, "Alpha", sampleRun(), {
+    cf: { country: "RS", city: "Belgrade" },
+    headers: { "cf-connecting-ip": "203.0.113.7" },
+  });
+  assert.deepEqual(stored, { status: 200, body: { ok: true } });
+  assert.deepEqual(store.runs, [
+    {
+      key: "alpha",
+      run: {
+        id: "1".repeat(32),
+        sessionId: "2".repeat(32),
+        startedAt: 1_765_000_000,
+        durationMs: 4_250,
+        score: 3,
+        ending: "died",
+        flaps: [
+          [12, "space"],
+          [40, "click"],
+          [71, "w"],
+        ],
+        version: "1.4.0",
+        os: "macos",
+      },
+      country: "RS",
+    },
+  ]);
+  assert.doesNotMatch(JSON.stringify(store.runs), /203\.0\.113\.7/);
+});
+
+test("a run without a usable country is stored without one", async () => {
+  const store = new MemoryStore();
+  await register(store, "Alpha");
+
+  await sendRun(store, "Alpha", sampleRun({ id: "a".repeat(32) }));
+  await sendRun(store, "Alpha", sampleRun({ id: "b".repeat(32) }), {
+    cf: { country: "Serbia" },
+  });
+  assert.deepEqual(
+    store.runs.map((stored) => stored.country),
+    [null, null],
+  );
+});
+
+test("a retried run is stored once", async () => {
+  const store = new MemoryStore();
+  await register(store, "Alpha");
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    assert.equal((await sendRun(store, "Alpha", sampleRun())).status, 200);
+  }
+  assert.equal(store.runs.length, 1);
+});
+
+test("invalid runs are rejected", async () => {
+  const store = new MemoryStore();
+  await register(store, "Alpha");
+
+  for (const overrides of [
+    { id: "short" },
+    { id: "A".repeat(32) },
+    { session_id: undefined },
+    { started_at: -1 },
+    { started_at: "1765000000" },
+    { duration_ms: 1.5 },
+    { duration_ms: 24 * 60 * 60 * 1000 + 1 },
+    { score: -1 },
+    { score: 4_294_967_296 },
+    { ending: "won" },
+    { flaps: "space" },
+    { flaps: [[12, "enter"]] },
+    { flaps: [[-1, "space"]] },
+    { flaps: [[12]] },
+    { flaps: Array.from({ length: 10_001 }, (_, tick) => [tick, "space"]) },
+    { version: "" },
+    { version: "1.4.0; DROP TABLE runs" },
+    { os: "Mac OS" },
+  ]) {
+    const response = await sendRun(store, "Alpha", sampleRun(overrides));
+    assert.equal(response.status, 400, JSON.stringify(overrides).slice(0, 80));
+  }
+  assert.deepEqual(store.runs, []);
+});
+
+test("a long run fits, but run uploads are still capped", async () => {
+  const store = new MemoryStore();
+  await register(store, "Alpha");
+
+  const longest = sampleRun({
+    flaps: Array.from({ length: 10_000 }, (_, index) => [
+      100_000 + index * 25,
+      "click",
+    ]),
+  });
+  assert.equal((await sendRun(store, "Alpha", longest)).status, 200);
+
+  const oversized = await sendRun(
+    store,
+    "Alpha",
+    sampleRun({ id: "c".repeat(32), padding: "x".repeat(256 * 1024) }),
+  );
+  assert.equal(oversized.status, 413);
+});
+
+test("nothing public reads runs back", async () => {
+  const store = new MemoryStore();
+  await register(store, "Alpha");
+  await sendRun(store, "Alpha", sampleRun());
+
+  for (const method of ["GET", "PUT", "DELETE"]) {
+    const response = await handleRequest(
+      request("/v1/players/Alpha/runs", { method, credential: ALPHA_CREDENTIAL }),
+      store,
+    );
+    assert.equal(response.status, 404, method);
+  }
+});
+
+test("the daily schedule deletes runs received more than a year ago", async () => {
+  const statements = [];
+  const database = {
+    prepare(sql) {
+      return {
+        bind: (...values) => ({
+          run: async () => statements.push({ sql, values }),
+        }),
+      };
+    },
+  };
+  const pending = [];
+  const scheduledTime = Date.UTC(2026, 11, 8, 3, 17);
+
+  await worker.scheduled(
+    { scheduledTime },
+    { DB: database },
+    { waitUntil: (promise) => pending.push(promise) },
+  );
+  await Promise.all(pending);
+
+  assert.equal(statements.length, 1);
+  assert.match(statements[0].sql, /DELETE FROM runs\s+WHERE received_at < \?1/);
+  assert.deepEqual(statements[0].values, [
+    scheduledTime / 1000 - RUN_RETENTION_SECONDS,
+  ]);
 });
