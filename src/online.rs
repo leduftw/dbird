@@ -2,7 +2,9 @@
 //!
 //! Online play is always explicit. The game keeps a small local profile only
 //! for the player's private credential, a cached best, and a score waiting to
-//! be retried; the leaderboard service remains the source of truth.
+//! be retried; the leaderboard service remains the source of truth. When the
+//! player shares telemetry, finished runs wait in a queue next to the profile
+//! until the background worker has sent them.
 
 use std::env;
 use std::fmt;
@@ -16,6 +18,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::storage::{atomic_write, state_file_path};
+use crate::telemetry::{Consent, Run, RunQueue};
 
 const PROFILE_VERSION: u8 = 1;
 const PROFILE_DIRECTORY: &str = "online";
@@ -234,6 +237,8 @@ fn valid_credential(value: &str) -> bool {
 pub struct OnlineSession {
     profile_path: PathBuf,
     profile: StoredProfile,
+    /// Unsent telemetry, available only when the player opted in.
+    runs: Option<RunQueue>,
     commands: Sender<WorkerCommand>,
     events: Receiver<WorkerEvent>,
     view: OnlineView,
@@ -242,6 +247,14 @@ pub struct OnlineSession {
 impl OnlineSession {
     /// Enables online play for `username` using the configured leaderboard URL.
     pub fn connect(username: &str) -> Result<Self, OnlineError> {
+        Self::connect_with_consent(username, None)
+    }
+
+    /// With consent, also sends finished runs and previously queued runs.
+    pub fn connect_with_consent(
+        username: &str,
+        consent: Option<Consent>,
+    ) -> Result<Self, OnlineError> {
         let username = Username::parse(username)?;
         let endpoint = configured_endpoint();
         let profile_path =
@@ -249,13 +262,14 @@ impl OnlineSession {
                 .ok_or_else(|| {
                     OnlineError::new("online play needs a writable user state directory")
                 })?;
-        Self::connect_at(username, endpoint, profile_path)
+        Self::connect_at(username, endpoint, profile_path, consent)
     }
 
     fn connect_at(
         username: Username,
         endpoint: String,
         profile_path: PathBuf,
+        consent: Option<Consent>,
     ) -> Result<Self, OnlineError> {
         let endpoint = validate_endpoint(endpoint)?;
         let profile = StoredProfile::load_or_create(&profile_path, &username)?;
@@ -263,6 +277,8 @@ impl OnlineSession {
         let (command_sender, command_receiver) = mpsc::channel();
         let (event_sender, event_receiver) = mpsc::channel();
         let worker_profile = profile.clone();
+        let runs = consent.map(|consent| RunQueue::new(&profile_path, consent, &endpoint));
+        let worker_runs = runs.clone();
 
         thread::Builder::new()
             .name("dbird-leaderboard".into())
@@ -272,6 +288,7 @@ impl OnlineSession {
                     worker_profile.username,
                     worker_profile.credential,
                     worker_profile.pending_high_score,
+                    worker_runs,
                     command_receiver,
                     event_sender,
                 );
@@ -291,6 +308,7 @@ impl OnlineSession {
                 detail: None,
             },
             profile,
+            runs,
             commands: command_sender,
             events: event_receiver,
         })
@@ -318,6 +336,16 @@ impl OnlineSession {
         self.commands
             .send(WorkerCommand::Submit(score))
             .map_err(|_| OnlineError::new("leaderboard worker stopped unexpectedly"))
+    }
+
+    /// Queues a finished run on disk, then asks the background worker to send
+    /// it. A run that can't be saved is skipped so play can continue.
+    pub fn record_run(&mut self, run: Run) {
+        if let Some(runs) = &self.runs
+            && runs.push(&run).is_ok()
+        {
+            let _ = self.commands.send(WorkerCommand::SendRuns);
+        }
     }
 
     /// Refreshes the global leaderboard without blocking the game loop.
@@ -410,6 +438,7 @@ fn validate_endpoint(value: String) -> Result<String, OnlineError> {
 enum WorkerCommand {
     Submit(u32),
     Refresh,
+    SendRuns,
 }
 
 enum WorkerEvent {
@@ -451,6 +480,7 @@ fn leaderboard_worker(
     username: String,
     credential: String,
     pending_score: u32,
+    runs: Option<RunQueue>,
     commands: Receiver<WorkerCommand>,
     events: Sender<WorkerEvent>,
 ) {
@@ -460,6 +490,7 @@ fn leaderboard_worker(
         .build();
     let agent = ureq::Agent::new_with_config(config);
     let mut pending_score = pending_score;
+    let runs = runs.as_ref();
     let mut registered = synchronize(
         &agent,
         &endpoint,
@@ -468,8 +499,31 @@ fn leaderboard_worker(
         &mut pending_score,
         &events,
     );
+    let mut send_pending = registered && runs.is_some();
 
-    while let Ok(command) = commands.recv() {
+    loop {
+        // Prioritize leaderboard commands between uploads, even during a
+        // long backlog. A failed upload waits for a fresh trigger.
+        let command = if send_pending {
+            match commands.try_recv() {
+                Ok(command) => command,
+                Err(TryRecvError::Empty) => {
+                    send_pending = runs.is_some_and(|runs| {
+                        send_next_run(runs, |run| {
+                            deliver_run(&agent, &endpoint, &username, &credential, run)
+                        })
+                    });
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => break,
+            }
+        } else {
+            let Ok(command) = commands.recv() else {
+                break;
+            };
+            command
+        };
+
         match command {
             WorkerCommand::Refresh => {
                 registered = synchronize(
@@ -480,6 +534,20 @@ fn leaderboard_worker(
                     &mut pending_score,
                     &events,
                 );
+                send_pending = registered && runs.is_some();
+            }
+            WorkerCommand::SendRuns => {
+                if !registered {
+                    registered = synchronize(
+                        &agent,
+                        &endpoint,
+                        &username,
+                        &credential,
+                        &mut pending_score,
+                        &events,
+                    );
+                }
+                send_pending = registered && runs.is_some();
             }
             WorkerCommand::Submit(score) => {
                 pending_score = pending_score.max(score);
@@ -570,6 +638,74 @@ fn submit_score(
         .header("Authorization", &format!("Bearer {credential}"))
         .send_json(ScoreSubmission { score });
     decode_response(result).and_then(|snapshot| validate_snapshot(snapshot, username))
+}
+
+/// Whether the worker is done with a run or should keep it for later.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Delivery {
+    Done,
+    Later,
+}
+
+/// Delivers one run and reports whether to try the next one.
+fn send_next_run(runs: &RunQueue, mut deliver: impl FnMut(&Run) -> Delivery) -> bool {
+    let Ok(Some((path, run))) = runs.next() else {
+        return false;
+    };
+    if !runs.is_current() {
+        return false;
+    }
+    match deliver(&run) {
+        Delivery::Done => runs.remove(&path).is_ok(),
+        Delivery::Later => false,
+    }
+}
+
+fn deliver_run(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    username: &str,
+    credential: &str,
+    run: &Run,
+) -> Delivery {
+    let result = agent
+        .post(format!("{endpoint}/v1/players/{username}/runs"))
+        .config()
+        .max_redirects(0)
+        .build()
+        .header("User-Agent", concat!("dbird/", env!("CARGO_PKG_VERSION")))
+        .header("Authorization", &format!("Bearer {credential}"))
+        .send_json(run);
+    match result {
+        Ok(mut response) if response.status().is_success() => {
+            #[derive(Deserialize)]
+            struct Acknowledgement {
+                ok: bool,
+            }
+
+            match response
+                .body_mut()
+                .with_config()
+                .limit(RESPONSE_LIMIT)
+                .read_json::<Acknowledgement>()
+            {
+                Ok(Acknowledgement { ok: true }) => Delivery::Done,
+                _ => Delivery::Later,
+            }
+        }
+        Ok(response) => delivery_after(response.status().as_u16()),
+        Err(_) => Delivery::Later,
+    }
+}
+
+/// Drops runs refused for a reason a retry can't change.
+fn delivery_after(status: u16) -> Delivery {
+    match status {
+        400 | 413 | 422 => Delivery::Done,
+        // Preserve the queue for account or service failures, including a
+        // Worker that doesn't have the runs route yet.
+        _ => Delivery::Later,
+    }
 }
 
 fn decode_response(
@@ -687,9 +823,13 @@ mod tests {
         let directory = TestDirectory::new();
         let path = directory.0.join("player.json");
         let username = Username::parse("QueueBird").expect("valid username");
-        let mut session =
-            OnlineSession::connect_at(username.clone(), "http://127.0.0.1:9".into(), path.clone())
-                .expect("create online session");
+        let mut session = OnlineSession::connect_at(
+            username.clone(),
+            "http://127.0.0.1:9".into(),
+            path.clone(),
+            None,
+        )
+        .expect("create online session");
 
         session.submit(27).expect("queue score");
 
@@ -698,6 +838,85 @@ mod tests {
         assert_eq!(stored.pending_high_score, 27);
         assert_eq!(session.high_score(), 27);
         assert_eq!(session.view().status, SyncStatus::Queued);
+    }
+
+    fn finished_run() -> Run {
+        let mut recorder = crate::telemetry::RunRecorder::new().expect("recorder");
+        recorder.start();
+        recorder.flap(12, crate::telemetry::FlapInput::Click);
+        recorder
+            .finish(120, 1, crate::telemetry::RunEnding::Died)
+            .expect("finished run")
+    }
+
+    #[test]
+    fn a_shared_run_is_queued_beside_the_profile_before_the_network_finishes() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("runbird.json");
+        let username = Username::parse("RunBird").expect("valid username");
+        let consent = crate::telemetry::test_consent(&directory.0);
+        let mut session = OnlineSession::connect_at(
+            username,
+            "http://127.0.0.1:9".into(),
+            path.clone(),
+            Some(consent.clone()),
+        )
+        .expect("create online session");
+
+        let run = finished_run();
+        session.record_run(run.clone());
+
+        let queue = RunQueue::new(&path, consent, "http://127.0.0.1:9");
+        assert_eq!(queue.next().unwrap().unwrap().1, run);
+    }
+
+    #[test]
+    fn without_telemetry_a_run_is_neither_queued_nor_sent() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("quietbird.json");
+        let username = Username::parse("QuietBird").expect("valid username");
+        let mut session =
+            OnlineSession::connect_at(username, "http://127.0.0.1:9".into(), path.clone(), None)
+                .expect("create online session");
+
+        session.record_run(finished_run());
+
+        assert!(!path.with_extension("runs").exists());
+    }
+
+    #[test]
+    fn an_upload_only_removes_the_acknowledged_run() {
+        let directory = TestDirectory::new();
+        let consent = crate::telemetry::test_consent(&directory.0);
+        let queue = RunQueue::new(
+            &directory.0.join("bird.json"),
+            consent,
+            "https://example.test",
+        );
+        let first = finished_run();
+        let second = finished_run();
+        queue.push(&first).unwrap();
+        queue.push(&second).unwrap();
+
+        assert!(send_next_run(&queue, |run| {
+            assert_eq!(run, &first);
+            Delivery::Done
+        }));
+        assert!(!send_next_run(&queue, |run| {
+            assert_eq!(run, &second);
+            Delivery::Later
+        }));
+        assert_eq!(queue.next().unwrap().unwrap().1, second);
+    }
+
+    #[test]
+    fn a_run_is_retried_only_when_the_service_might_take_it_later() {
+        for status in [400, 413, 422] {
+            assert_eq!(delivery_after(status), Delivery::Done, "{status}");
+        }
+        for status in [301, 401, 403, 404, 408, 409, 429, 500, 502, 503] {
+            assert_eq!(delivery_after(status), Delivery::Later, "{status}");
+        }
     }
 
     #[test]

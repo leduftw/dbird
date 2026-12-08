@@ -113,6 +113,28 @@ DBIRD_LEADERBOARD_URL=http://127.0.0.1:8787 \
 
 See the [leaderboard deployment guide](https://github.com/leduftw/dbird/blob/main/leaderboard/README.md) for local development, deployment, cost notes, and the API's security boundary.
 
+### Gameplay telemetry
+
+Online games share gameplay telemetry with your configured leaderboard service only when you opt in. The first online game asks once, and the answer applies to all profiles in the same dbird state directory. The leaderboard works either way. Offline play never records or sends gameplay telemetry.
+
+With telemetry on, dbird sends one record for each run:
+
+- when the run started, how long it was played (pauses don't count), its score, and whether the bird died or the player quit
+- the first 10,000 flaps, with their timing and whether `Space`, `↑`, `W`, `K` or a mouse click caused each one
+- the dbird version and operating system, and random IDs for the run and for that launch of the game
+
+Records are linked to your online username. The official leaderboard service adds the country Cloudflare reports when the run is uploaded and never stores your IP address. The records are private to the Cloudflare account. A daily cleanup deletes records received more than a year ago.
+
+A run that can't be uploaded waits next to your online profile for a later online game. The queue keeps the newest 500 runs per profile and retries each run with the original leaderboard service. If you upload a queued run from a different country, the record reflects the country at upload time.
+
+```sh
+dbird telemetry        # show the current choice
+dbird telemetry on     # share telemetry from online games
+dbird telemetry off    # stop sharing and delete unsent runs
+```
+
+Turning telemetry off also stops sharing from games already running. A request already in flight can still finish. Setting `DO_NOT_TRACK` to a nonempty value other than `0` or `false` turns telemetry off and skips the question. dbird ignores surrounding whitespace and accepts any capitalization of `false`. The saved choice is kept in `telemetry.json`, in the same state directory as the high score described below.
+
 ## Options
 
 ```text
@@ -120,9 +142,10 @@ Usage: dbird [OPTIONS]
        dbird <COMMAND>
 
 Commands:
-  update   Update dbird to the latest release
-  version  Print the version
-  help     Print this message or the help of the given subcommand(s)
+  update     Update dbird to the latest release
+  telemetry  Show or change whether online games share gameplay telemetry
+  version    Print the version
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
       --ascii          Use ASCII-only graphics

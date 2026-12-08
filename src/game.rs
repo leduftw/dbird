@@ -326,6 +326,12 @@ impl Game {
         self.death_cause
     }
 
+    /// Ticks of active play in the current round, 60 per second. Pauses and
+    /// the dying animation don't count.
+    pub const fn playing_ticks(&self) -> u64 {
+        self.playing_ticks
+    }
+
     fn reset_round(&mut self) {
         self.bird_x = f64::from(BIRD_START_X);
         self.bird_y = f64::from(BIRD_START_Y);

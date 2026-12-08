@@ -11,11 +11,12 @@ use crossterm::event::{
     MouseEventKind,
 };
 use dbird::audio::{Audio, Sound};
-use dbird::cli::{self, CliCommand, CliOptions};
+use dbird::cli::{self, CliCommand, CliOptions, TelemetrySetting};
 use dbird::game::{DeathCause, Game, Phase};
 use dbird::online::OnlineSession;
 use dbird::signals::ShutdownSignals;
 use dbird::storage::HighScoreStore;
+use dbird::telemetry::{self, FlapInput, RunEnding, RunRecorder};
 use dbird::terminal::{TerminalSession, install_panic_hook};
 use dbird::theme::ThemeState;
 use dbird::ui::{self, UiOptions};
@@ -31,7 +32,7 @@ const MAX_FRAME_DELTA: Duration = Duration::from_millis(100);
 enum KeyAction {
     None,
     Quit,
-    Flap,
+    Flap(FlapInput),
     Start,
     CycleTheme,
     ToggleLeaderboard,
@@ -54,6 +55,11 @@ fn main() -> ExitCode {
     };
     let result = match command {
         CliCommand::Update => return update::run(),
+        CliCommand::Telemetry(setting) => {
+            telemetry::command(setting.map(|setting| setting == TelemetrySetting::On))
+                .map_err(Into::into)
+                .and_then(|text| write_stdout(&text))
+        }
         CliCommand::Version => write_stdout(&format!("{}\n", cli::version_text())),
         // Only a bare `dbird` falls back to its help. WinGet's validation
         // starts every new version that way, without a terminal.
@@ -91,11 +97,23 @@ fn run_game(options: CliOptions) -> Result<(), Box<dyn Error>> {
     if options.reset_score {
         score_store.reset()?;
     }
+    // Asked before the game takes over the terminal, and only online: offline
+    // play never records or sends telemetry.
+    let consent = if options.online_username.is_some() {
+        telemetry::online_consent()?
+    } else {
+        None
+    };
     let mut online = options
         .online_username
         .as_deref()
-        .map(OnlineSession::connect)
+        .map(|username| OnlineSession::connect_with_consent(username, consent.clone()))
         .transpose()?;
+    let mut recorder = if consent.is_some() {
+        RunRecorder::new().ok()
+    } else {
+        None
+    };
     let mut high_score = online.as_ref().map_or_else(
         || score_store.load().min(u64::from(u32::MAX)) as u32,
         OnlineSession::high_score,
@@ -188,6 +206,7 @@ fn run_game(options: CliOptions) -> Result<(), Box<dyn Error>> {
             if game.death_cause() == Some(DeathCause::Pipe) {
                 pending_sounds.push_back((frame_started + Duration::from_millis(500), Sound::Die));
             }
+            finish_run(&mut recorder, online.as_mut(), &game, RunEnding::Died);
         }
         if phase_before_update == Phase::Dying && game.phase == Phase::GameOver {
             audio.play(Sound::Swoosh);
@@ -260,10 +279,18 @@ fn run_game(options: CliOptions) -> Result<(), Box<dyn Error>> {
                                 should_quit = true;
                                 break;
                             }
-                            KeyAction::Flap => audio.play(Sound::Wing),
+                            KeyAction::Flap(input) => {
+                                audio.play(Sound::Wing);
+                                record_flap(&mut recorder, &game, input);
+                            }
                             KeyAction::Start => {
                                 pending_sounds.clear();
                                 audio.play(Sound::Wing);
+                                if let Some(recorder) = recorder.as_mut()
+                                    && consent.as_ref().is_some_and(telemetry::Consent::is_current)
+                                {
+                                    recorder.start();
+                                }
                             }
                             KeyAction::CycleTheme => ui_options.cycle_theme(),
                             KeyAction::ToggleLeaderboard => {
@@ -280,16 +307,19 @@ fn run_game(options: CliOptions) -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
-                Event::Mouse(mouse)
-                    if !leaderboard_visible
-                        && handle_mouse(mouse, fits, &mut game) == KeyAction::Flap =>
-                {
-                    audio.play(Sound::Wing);
+                Event::Mouse(mouse) if !leaderboard_visible => {
+                    if let KeyAction::Flap(input) = handle_mouse(mouse, fits, &mut game) {
+                        audio.play(Sound::Wing);
+                        record_flap(&mut recorder, &game, input);
+                    }
                 }
                 _ => {}
             }
         }
     }
+
+    // A run still going when the player leaves ends as quit.
+    finish_run(&mut recorder, online.as_mut(), &game, RunEnding::Quit);
 
     if unsaved_best {
         let save_result = if let Some(session) = online.as_mut() {
@@ -375,25 +405,35 @@ fn handle_key(
     }
 
     match key.code {
-        KeyCode::Char(' ') | KeyCode::Up => {
-            if game.flap() {
-                return KeyAction::Flap;
-            }
-        }
-        KeyCode::Char(character) if matches!(character.to_ascii_lowercase(), 'w' | 'k') => {
-            if game.flap() {
-                return KeyAction::Flap;
-            }
-        }
         KeyCode::Char(character)
             if key.kind == KeyEventKind::Press && character.eq_ignore_ascii_case(&'p') =>
         {
             game.toggle_pause();
         }
-        _ => {}
+        code => {
+            if let Some(input) = flap_input(code)
+                && game.flap()
+            {
+                return KeyAction::Flap(input);
+            }
+        }
     }
 
     KeyAction::None
+}
+
+/// The flap key behind `code`, if it is one.
+fn flap_input(code: KeyCode) -> Option<FlapInput> {
+    match code {
+        KeyCode::Char(' ') => Some(FlapInput::Space),
+        KeyCode::Up => Some(FlapInput::Up),
+        KeyCode::Char(character) => match character.to_ascii_lowercase() {
+            'w' => Some(FlapInput::W),
+            'k' => Some(FlapInput::K),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn handle_leaderboard_key(key: KeyEvent) -> LeaderboardAction {
@@ -421,9 +461,31 @@ fn handle_leaderboard_key(key: KeyEvent) -> LeaderboardAction {
 
 fn handle_mouse(mouse: MouseEvent, terminal_fits: bool, game: &mut Game) -> KeyAction {
     if mouse.kind == MouseEventKind::Down(MouseButton::Left) && terminal_fits && game.flap() {
-        return KeyAction::Flap;
+        return KeyAction::Flap(FlapInput::Click);
     }
     KeyAction::None
+}
+
+/// Notes a flap in the run being recorded, when telemetry is on.
+fn record_flap(recorder: &mut Option<RunRecorder>, game: &Game, input: FlapInput) {
+    if let Some(recorder) = recorder.as_mut() {
+        recorder.flap(game.playing_ticks(), input);
+    }
+}
+
+/// Ends the run being recorded, if any, and hands it to the online session.
+fn finish_run(
+    recorder: &mut Option<RunRecorder>,
+    online: Option<&mut OnlineSession>,
+    game: &Game,
+    ending: RunEnding,
+) {
+    if let Some(recorder) = recorder.as_mut()
+        && let Some(session) = online
+        && let Some(run) = recorder.finish(game.playing_ticks(), game.score, ending)
+    {
+        session.record_run(run);
+    }
 }
 
 fn random_seed() -> u64 {
@@ -473,7 +535,67 @@ mod tests {
         assert_eq!(handle_mouse(left_down, true, &mut game), KeyAction::None);
 
         assert!(game.start());
-        assert_eq!(handle_mouse(left_down, true, &mut game), KeyAction::Flap);
+        assert_eq!(
+            handle_mouse(left_down, true, &mut game),
+            KeyAction::Flap(FlapInput::Click)
+        );
+    }
+
+    #[test]
+    fn every_flap_key_reports_which_input_it_was() {
+        let area = Rect::new(0, 0, 82, 26);
+        for (code, input) in [
+            (KeyCode::Char(' '), FlapInput::Space),
+            (KeyCode::Up, FlapInput::Up),
+            (KeyCode::Char('w'), FlapInput::W),
+            (KeyCode::Char('W'), FlapInput::W),
+            (KeyCode::Char('k'), FlapInput::K),
+            (KeyCode::Char('K'), FlapInput::K),
+        ] {
+            let mut game = Game::new(80, 20, 7);
+            let mut new_best = false;
+            assert!(game.start());
+            assert_eq!(
+                handle_key(key(code), area, true, &mut game, &mut new_best),
+                KeyAction::Flap(input),
+                "{code:?}"
+            );
+        }
+        for code in [KeyCode::Enter, KeyCode::Down, KeyCode::Char('j')] {
+            assert_eq!(flap_input(code), None, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_records_flaps_at_their_tick_and_ends_once() {
+        let mut game = Game::new(80, 20, 7);
+        let mut recorder = Some(RunRecorder::new().expect("recorder"));
+        assert!(game.start());
+        recorder.as_mut().unwrap().start();
+        for _ in 0..30 {
+            game.update(dbird::game::FIXED_STEP_SECONDS);
+        }
+        record_flap(&mut recorder, &game, FlapInput::K);
+
+        let run = recorder
+            .as_mut()
+            .unwrap()
+            .finish(game.playing_ticks(), game.score, RunEnding::Quit)
+            .expect("run");
+        assert_eq!(run.flaps, vec![(30, FlapInput::K)]);
+        assert_eq!(run.duration_ms, 500);
+        assert_eq!(run.ending, RunEnding::Quit);
+
+        // Without an online session nothing is handed over, and the recorder
+        // has no run left to end twice.
+        finish_run(&mut recorder, None, &game, RunEnding::Quit);
+        assert!(
+            recorder
+                .as_mut()
+                .unwrap()
+                .finish(1, 0, RunEnding::Quit)
+                .is_none()
+        );
     }
 
     #[test]
