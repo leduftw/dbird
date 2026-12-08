@@ -27,6 +27,9 @@ const PROFILE_DIRECTORY: &str = "online";
 /// `<username>.runs.json` beside `<username>.json`. Usernames have no dots,
 /// so a queue can never be mistaken for a profile.
 const RUN_QUEUE_EXTENSION: &str = "runs.json";
+/// Queued runs sent per trigger. Leaderboard refreshes wait for the same
+/// thread, so a long backlog goes out a few runs at a time.
+const RUNS_PER_SEND: usize = 10;
 const ENDPOINT_ENVIRONMENT: &str = "DBIRD_LEADERBOARD_URL";
 const OFFICIAL_ENDPOINT: &str = "https://dbird-leaderboard.leduftw.workers.dev";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
@@ -632,8 +635,6 @@ enum Delivery {
     Later,
 }
 
-/// Sends queued runs oldest first, until the queue is empty or the service
-/// can't take one now. The worker holds the lock only between requests.
 fn send_runs(
     agent: &ureq::Agent,
     endpoint: &str,
@@ -641,14 +642,21 @@ fn send_runs(
     credential: &str,
     runs: Option<&Mutex<RunQueue>>,
 ) {
-    let Some(runs) = runs else {
-        return;
-    };
-    loop {
+    if let Some(runs) = runs {
+        send_queued(runs, |run| {
+            deliver_run(agent, endpoint, username, credential, run)
+        });
+    }
+}
+
+/// Delivers up to [`RUNS_PER_SEND`] queued runs oldest first, stopping when
+/// the service can't take one now. The lock is held only between requests.
+fn send_queued(runs: &Mutex<RunQueue>, mut deliver: impl FnMut(&Run) -> Delivery) {
+    for _ in 0..RUNS_PER_SEND {
         let Some(run) = lock(runs).front().cloned() else {
             return;
         };
-        match deliver_run(agent, endpoint, username, credential, &run) {
+        match deliver(&run) {
             Delivery::Done => {
                 let _ = lock(runs).remove(&run.id);
             }
@@ -892,6 +900,42 @@ mod tests {
         session.record_run(finished_run());
 
         assert!(!directory.0.join("quietbird.runs.json").exists());
+    }
+
+    #[test]
+    fn queued_runs_go_out_oldest_first_a_few_at_a_time() {
+        let directory = TestDirectory::new();
+        let queue = Mutex::new(RunQueue::load(directory.0.join("bird.runs.json")));
+        let ids: Vec<String> = (0..RUNS_PER_SEND + 3)
+            .map(|index| format!("{index:032x}"))
+            .collect();
+        for id in &ids {
+            let mut run = finished_run();
+            run.id = id.clone();
+            lock(&queue).push(run).expect("queue run");
+        }
+
+        let mut sent = Vec::new();
+        send_queued(&queue, |run| {
+            sent.push(run.id.clone());
+            Delivery::Done
+        });
+        assert_eq!(sent, ids[..RUNS_PER_SEND]);
+        assert_eq!(lock(&queue).len(), 3);
+
+        let mut attempts = 0;
+        send_queued(&queue, |_| {
+            attempts += 1;
+            Delivery::Later
+        });
+        assert_eq!(
+            attempts, 1,
+            "the first run the service can't take stops the sending"
+        );
+        assert_eq!(
+            lock(&queue).front().map(|run| run.id.as_str()),
+            Some(ids[RUNS_PER_SEND].as_str())
+        );
     }
 
     #[test]
