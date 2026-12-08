@@ -33,10 +33,10 @@ const QUESTION: &str = "\
 Share gameplay telemetry with dbird's developer?
 
 For each run in an online game, dbird would send when it started, how long it
-lasted, its score, every flap with the key or mouse button behind it, and the
-dbird version and operating system, linked to your online username. The
-leaderboard service adds your country and never stores your IP address.
-Offline play never sends anything, and the leaderboard works either way.
+lasted, its score and how it ended, every flap with the key or mouse button
+behind it, and the dbird version and operating system, linked to your online
+username. The leaderboard service adds your country and never stores your IP
+address. Offline play sends nothing, and the leaderboard works either way.
 Change your answer any time with `dbird telemetry on` or `dbird telemetry off`.
 
 ";
@@ -547,8 +547,10 @@ mod tests {
 
         let (_, shown) = answer("maybe\nn\n");
         assert!(shown.starts_with(QUESTION));
-        assert!(shown.contains("never stores your IP address"));
-        assert!(shown.contains("Offline play never sends anything"));
+        assert!(QUESTION.lines().all(|line| line.len() <= 80));
+        let words = QUESTION.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("never stores your IP address"));
+        assert!(words.contains("Offline play sends nothing"));
         assert_eq!(shown.matches(PROMPT).count(), 2);
         assert_eq!(shown.matches("Please answer y or n.").count(), 1);
     }
